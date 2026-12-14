@@ -10,16 +10,13 @@ import {
 } from "lucide-vue-next";
 import logoUrl from "./assets/logo.svg";
 import { useAuthStore } from "./stores/authStore";
-import { useConnectionStore } from "./stores/connectionStore";
 
 const router = useRouter();
 const route = useRoute();
 const auth = useAuthStore();
-const connection = useConnectionStore();
 
 onMounted(async () => {
     await auth.bootstrap();
-    await connection.checkConfigured();
 });
 
 const userInitial = computed(() => {
@@ -32,30 +29,20 @@ async function handleLogout() {
     router.push("/login");
 }
 
-const navItems = computed(() => {
-    const items = [
-        { path: "/process", label: "ประมวลผล", icon: Play },
-        { path: "/items", label: "รายการ", icon: LayoutList },
-    ];
-
-    // Connection setup is a first-install step only. Hide it after the
-    // connection has been saved so staff never change it by accident.
-    if (!connection.configured) {
-        items.push({
-            path: "/settings/connection",
-            label: "เชื่อมต่อฐานข้อมูล",
-            icon: Database,
-        });
-    }
-
-    items.push({
+const navItems = [
+    { path: "/process", label: "ประมวลผล", icon: Play },
+    { path: "/items", label: "รายการ", icon: LayoutList },
+    {
         path: "/settings/import-export",
         label: "นำเข้า / ส่งออก",
         icon: ArrowDownUp,
-    });
-
-    return items;
-});
+    },
+    {
+        path: "/settings/connection",
+        label: "ตั้งค่าการเชื่อมต่อ",
+        icon: Database,
+    },
+];
 
 function isActive(path: string) {
     return route.path.startsWith(path);
