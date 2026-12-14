@@ -1,6 +1,8 @@
 use crate::db::AppDatabase;
 use crate::models::*;
 use crate::CancelFlag;
+use crate::SessionState;
+use crate::{auth, crypto::SettingCipher};
 use ahash::AHashMap;
 #[allow(unused_imports)]
 use calamine::{open_workbook_auto, Data, Reader};
@@ -52,48 +54,188 @@ fn decode_mysql_bytes(b: &[u8]) -> String {
 // Connection Config
 // ═══════════════════════════════════════════
 
-#[tauri::command]
-pub fn get_connection(db: State<'_, AppDatabase>) -> Result<ConnectionConfig, String> {
-    let conn = db.conn.lock().map_err(|e| e.to_string())?;
-    let mut stmt = conn
-        .prepare("SELECT host, port, database_name, username, password_enc FROM connection_config WHERE id = 1")
-        .map_err(|e| e.to_string())?;
-    let config = stmt
-        .query_row([], |row| {
-            Ok(ConnectionConfig {
+struct StoredConnection {
+    host: String,
+    port: u16,
+    database_name: String,
+    username: String,
+    password_enc: String,
+}
+
+fn read_stored_connection(conn: &rusqlite::Connection) -> Result<StoredConnection, String> {
+    conn.query_row(
+        "SELECT host, port, database_name, username, password_enc FROM connection_config WHERE id = 1",
+        [],
+        |row| {
+            Ok(StoredConnection {
                 host: row.get(0)?,
                 port: row.get::<_, i32>(1)? as u16,
                 database_name: row.get(2)?,
                 username: row.get(3)?,
-                password: row.get(4)?,
+                password_enc: row.get(4)?,
             })
-        })
+        },
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// If a legacy plaintext password is found, encrypt it and write it back.
+fn ensure_encrypted_password(
+    conn: &rusqlite::Connection,
+    password_enc: &str,
+) -> Result<String, String> {
+    if password_enc.is_empty() || SettingCipher::is_encrypted(password_enc) {
+        return Ok(password_enc.to_string());
+    }
+
+    let cipher = SettingCipher::new()?;
+    let encrypted = cipher.encrypt(password_enc)?;
+    conn.execute(
+        "UPDATE connection_config SET password_enc = ?1, updated_at = datetime('now','localtime') WHERE id = 1",
+        params![encrypted],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(encrypted)
+}
+
+fn decrypt_stored_password(
+    conn: &rusqlite::Connection,
+    cipher: &SettingCipher,
+    password_enc: &str,
+) -> Result<String, String> {
+    if password_enc.is_empty() {
+        return Ok(String::new());
+    }
+
+    let decoded = cipher.decrypt_with_legacy(password_enc)?;
+    if decoded.legacy {
+        let reencrypted = cipher.encrypt(&decoded.value)?;
+        conn.execute(
+            "UPDATE connection_config SET password_enc = ?1, updated_at = datetime('now','localtime') WHERE id = 1",
+            params![reencrypted],
+        )
         .map_err(|e| e.to_string())?;
-    Ok(config)
+    }
+    Ok(decoded.value)
+}
+
+/// Load the saved connection with the password decrypted for internal use.
+fn load_connection_config(conn: &rusqlite::Connection) -> Result<ConnectionConfig, String> {
+    let stored = read_stored_connection(conn)?;
+    let password_enc = ensure_encrypted_password(conn, &stored.password_enc)?;
+    let cipher = SettingCipher::new()?;
+    let password = decrypt_stored_password(conn, &cipher, &password_enc)?;
+
+    Ok(ConnectionConfig {
+        host: stored.host,
+        port: stored.port,
+        database_name: stored.database_name,
+        username: stored.username,
+        password,
+        has_saved_password: !password_enc.is_empty(),
+        password_error: None,
+    })
+}
+
+fn build_mysql_opts(config: &ConnectionConfig) -> mysql_async::Opts {
+    use mysql_async::{Opts, OptsBuilder};
+
+    Opts::from(
+        OptsBuilder::default()
+            .ip_or_hostname(config.host.clone())
+            .tcp_port(config.port)
+            .db_name(Some(config.database_name.clone()))
+            .user(Some(config.username.clone()))
+            .pass(Some(config.password.clone()))
+            .init(vec!["SET NAMES utf8mb4"]),
+    )
+}
+
+#[tauri::command]
+pub fn get_connection(db: State<'_, AppDatabase>) -> Result<ConnectionConfig, String> {
+    let conn = db.conn.lock().map_err(|e| e.to_string())?;
+    let stored = read_stored_connection(&conn)?;
+    let password_enc = ensure_encrypted_password(&conn, &stored.password_enc)?;
+
+    // Verify that the stored password can be decrypted, but never expose it.
+    // If the keychain key changed/vanished, the UI can ask for a new password
+    // instead of failing later at login.
+    let password_error = if password_enc.is_empty() {
+        None
+    } else {
+        let cipher = SettingCipher::new()?;
+        decrypt_stored_password(&conn, &cipher, &password_enc).err()
+    };
+
+    Ok(ConnectionConfig {
+        host: stored.host,
+        port: stored.port,
+        database_name: stored.database_name,
+        username: stored.username,
+        password: String::new(),
+        has_saved_password: !password_enc.is_empty(),
+        password_error,
+    })
 }
 
 #[tauri::command]
 pub fn save_connection(db: State<'_, AppDatabase>, config: ConnectionConfig) -> Result<(), String> {
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
+
+    let existing_enc: String = conn
+        .query_row(
+            "SELECT password_enc FROM connection_config WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or_default();
+
+    // Encrypt a newly typed password. If the field is blank, keep the
+    // previously saved (encrypted) password untouched.
+    let password_enc = if !config.password.is_empty() {
+        SettingCipher::new()?.encrypt(&config.password)?
+    } else if !existing_enc.is_empty() && !SettingCipher::is_encrypted(&existing_enc) {
+        SettingCipher::new()?.encrypt(&existing_enc)?
+    } else {
+        existing_enc
+    };
+
     conn.execute(
         "UPDATE connection_config SET host = ?1, port = ?2, database_name = ?3, username = ?4, password_enc = ?5, updated_at = datetime('now','localtime') WHERE id = 1",
-        params![config.host, config.port as i32, config.database_name, config.username, config.password],
+        params![
+            config.host,
+            config.port as i32,
+            config.database_name,
+            config.username,
+            password_enc
+        ],
     )
     .map_err(|e| e.to_string())?;
     Ok(())
 }
 
 #[tauri::command]
-pub async fn test_connection(config: ConnectionConfig) -> Result<String, String> {
-    use mysql_async::prelude::*;
-    use mysql_async::Opts;
+pub fn connection_configured(db: State<'_, AppDatabase>) -> Result<bool, String> {
+    let conn = db.conn.lock().map_err(|e| e.to_string())?;
+    let stored = read_stored_connection(&conn)?;
+    Ok(!stored.host.trim().is_empty() && !stored.username.trim().is_empty())
+}
 
-    let url = format!(
-        "mysql://{}:{}@{}:{}/{}",
-        config.username, config.password, config.host, config.port, config.database_name
-    );
-    let opts = Opts::from_url(&url).map_err(|e| format!("Invalid connection URL: {}", e))?;
-    let pool = mysql_async::Pool::new(opts);
+#[tauri::command]
+pub async fn test_connection(
+    db: State<'_, AppDatabase>,
+    config: ConnectionConfig,
+) -> Result<String, String> {
+    use mysql_async::prelude::*;
+
+    let mut config = config;
+    // Blank password means "use the password saved in SQLite".
+    if config.password.is_empty() {
+        let conn = db.conn.lock().map_err(|e| e.to_string())?;
+        config.password = load_connection_config(&conn)?.password;
+    }
+
+    let pool = mysql_async::Pool::new(build_mysql_opts(&config));
     let mut conn = pool
         .get_conn()
         .await
@@ -107,6 +249,158 @@ pub async fn test_connection(config: ConnectionConfig) -> Result<String, String>
         .await
         .map_err(|e| format!("Disconnect error: {}", e))?;
     Ok("เชื่อมต่อสำเร็จ".to_string())
+}
+
+// ═══════════════════════════════════════════
+// Authentication (HOSxP officer)
+// ═══════════════════════════════════════════
+
+#[derive(Debug, serde::Deserialize)]
+pub struct LoginInput {
+    pub username: String,
+    pub password: String,
+}
+
+#[tauri::command]
+pub async fn login(
+    db: State<'_, AppDatabase>,
+    session: State<'_, crate::SessionState>,
+    input: LoginInput,
+) -> Result<SessionUser, String> {
+    use mysql_async::prelude::*;
+
+    let username = input.username.trim().to_string();
+    if username.is_empty() {
+        return Err("กรุณากรอกชื่อผู้ใช้".to_string());
+    }
+    if username.chars().count() > 100 {
+        return Err("ชื่อผู้ใช้ยาวเกินไป".to_string());
+    }
+    if input.password.is_empty() {
+        return Err("กรุณากรอกรหัสผ่าน".to_string());
+    }
+    if input.password.chars().count() > 200 {
+        return Err("รหัสผ่านยาวเกินไป".to_string());
+    }
+
+    session.clear()?;
+
+    let config = {
+        let conn = db.conn.lock().map_err(|e| e.to_string())?;
+        load_connection_config(&conn)?
+    };
+    if config.host.trim().is_empty() || config.username.trim().is_empty() {
+        return Err("ยังไม่ได้ตั้งค่าการเชื่อมต่อ HOSxP".to_string());
+    }
+
+    let sql = r#"
+        SELECT
+            CAST(o.officer_id AS SIGNED) AS officer_id,
+            o.officer_login_name AS login_name,
+            COALESCE(o.officer_login_password_md5, '') AS password_md5,
+            COALESCE(o.officer_active, 'N') AS active,
+            CAST(COALESCE(o.officer_authentication_type_id, 1) AS SIGNED) AS auth_type_id,
+            NULLIF(o.officer_doctor_code, '') AS doctor_code,
+            COALESCE(
+                NULLIF(TRIM(CONCAT(
+                    COALESCE(o.officer_pname, ''),
+                    COALESCE(o.officer_fname, ''),
+                    ' ',
+                    COALESCE(o.officer_lname, '')
+                )), ''),
+                NULLIF(TRIM(d.name), ''),
+                ''
+            ) AS display_name
+        FROM officer o
+        LEFT JOIN doctor d ON d.code = NULLIF(o.officer_doctor_code, '')
+        WHERE o.officer_login_name = ?
+        LIMIT 1
+    "#;
+
+    let pool = mysql_async::Pool::new(build_mysql_opts(&config));
+    let mut conn = match pool.get_conn().await {
+        Ok(conn) => conn,
+        Err(e) => {
+            let _ = pool.disconnect().await;
+            return Err(format!("เชื่อมต่อฐานข้อมูล HOSxP ไม่สำเร็จ: {}", e));
+        }
+    };
+
+    let row_result: Result<Option<mysql_async::Row>, _> =
+        conn.exec_first(sql, (username.as_str(),)).await;
+    drop(conn);
+    let _ = pool.disconnect().await;
+
+    let row = row_result.map_err(|e| format!("ดึงข้อมูลบัญชีผู้ใช้ไม่สำเร็จ: {}", e))?;
+    let Some(mut row) = row else {
+        return Err("ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง".to_string());
+    };
+
+    let officer_id = row
+        .take_opt::<i64, _>("officer_id")
+        .and_then(|v| v.ok())
+        .unwrap_or(0);
+    let login_name = row
+        .take_opt::<String, _>("login_name")
+        .and_then(|v| v.ok())
+        .unwrap_or_default();
+    let password_md5 = row
+        .take_opt::<String, _>("password_md5")
+        .and_then(|v| v.ok())
+        .unwrap_or_default();
+    let active = row
+        .take_opt::<String, _>("active")
+        .and_then(|v| v.ok())
+        .unwrap_or_else(|| "N".to_string());
+    let auth_type_id = row
+        .take_opt::<i64, _>("auth_type_id")
+        .and_then(|v| v.ok())
+        .unwrap_or(1);
+    let doctor_code = row
+        .take_opt::<Option<String>, _>("doctor_code")
+        .and_then(|v| v.ok())
+        .flatten();
+    let display_name = row
+        .take_opt::<String, _>("display_name")
+        .and_then(|v| v.ok())
+        .unwrap_or_default();
+
+    if !active.eq_ignore_ascii_case("Y") {
+        return Err("บัญชีนี้ถูกปิดใช้งาน กรุณาติดต่อผู้ดูแลระบบ".to_string());
+    }
+    if auth_type_id != 1 {
+        return Err("บัญชีนี้ใช้การยืนยันตัวตนแบบ LDAP ซึ่งยังไม่เปิดใช้งาน".to_string());
+    }
+    if !auth::verify_password(&input.password, &password_md5) {
+        return Err("ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง".to_string());
+    }
+
+    let display_name = if display_name.trim().is_empty() {
+        login_name.clone()
+    } else {
+        display_name
+    };
+    let user = SessionUser {
+        officer_id,
+        login_name,
+        display_name,
+        doctor_code,
+        role: "STAFF".to_string(),
+    };
+    session.set(Some(user.clone()))?;
+    Ok(user)
+}
+
+#[tauri::command]
+pub fn logout(session: State<'_, crate::SessionState>) -> Result<(), String> {
+    session.clear()
+}
+
+#[tauri::command]
+pub fn current_session(
+    session: State<'_, crate::SessionState>,
+) -> Result<Option<SessionUser>, String> {
+    session.current()
 }
 
 // ═══════════════════════════════════════════
@@ -166,10 +460,13 @@ pub fn validate_sql(sql: String) -> SqlValidation {
 #[tauri::command]
 pub async fn run_sql_preview(
     db: State<'_, AppDatabase>,
+    session: State<'_, SessionState>,
     sql: String,
     date_from: String,
     date_to: String,
 ) -> Result<Vec<Map<String, Value>>, String> {
+    session.require()?;
+
     let validation = is_safe_sql(&sql);
     if !validation.safe {
         return Err(validation.reason.unwrap_or("Unsafe SQL".to_string()));
@@ -177,34 +474,12 @@ pub async fn run_sql_preview(
 
     let conn_config = {
         let conn = db.conn.lock().map_err(|e| e.to_string())?;
-        let mut stmt = conn
-            .prepare("SELECT host, port, database_name, username, password_enc FROM connection_config WHERE id = 1")
-            .map_err(|e| e.to_string())?;
-        stmt.query_row([], |row| {
-            Ok(ConnectionConfig {
-                host: row.get(0)?,
-                port: row.get::<_, i32>(1)? as u16,
-                database_name: row.get(2)?,
-                username: row.get(3)?,
-                password: row.get(4)?,
-            })
-        })
-        .map_err(|e| e.to_string())?
+        load_connection_config(&conn)?
     };
 
     use mysql_async::prelude::*;
-    use mysql_async::Opts;
 
-    let url = format!(
-        "mysql://{}:{}@{}:{}/{}",
-        conn_config.username,
-        conn_config.password,
-        conn_config.host,
-        conn_config.port,
-        conn_config.database_name
-    );
-    let opts = Opts::from_url(&url).map_err(|e| format!("Invalid connection URL: {}", e))?;
-    let pool = mysql_async::Pool::new(opts);
+    let pool = mysql_async::Pool::new(build_mysql_opts(&conn_config));
     let mut conn = pool
         .get_conn()
         .await
@@ -344,6 +619,223 @@ pub fn delete_claim_item(db: State<'_, AppDatabase>, id: i64) -> Result<(), Stri
     conn.execute("DELETE FROM claim_item WHERE id = ?1", params![id])
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// คัดลอกรายการกระทบยอดพร้อมการตั้งค่าทั้งหมด
+/// (SQL, Excel source/sheets/columns, joins, mappings, compensation diff, sum columns)
+/// แล้วคืนรายการใหม่ ให้ผู้ใช้เข้าไปแก้ไขการตั้งค่าต่อได้ทันที
+#[tauri::command]
+pub fn duplicate_claim_item(
+    db: State<'_, AppDatabase>,
+    source_id: i64,
+    name: String,
+    description: String,
+) -> Result<ClaimItem, String> {
+    let mut conn = db.conn.lock().map_err(|e| e.to_string())?;
+    duplicate_claim_item_impl(&mut conn, source_id, name, description)
+}
+
+fn duplicate_claim_item_impl(
+    conn: &mut rusqlite::Connection,
+    source_id: i64,
+    name: String,
+    description: String,
+) -> Result<ClaimItem, String> {
+    // Migration-safe: เผื่อฐานข้อมูลเดิมยังไม่มีคอลัมน์ show_filename
+    let _ = conn.execute(
+        "ALTER TABLE compensation_diff_config ADD COLUMN show_filename INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+    let source_name: String = match tx.query_row(
+        "SELECT name FROM claim_item WHERE id = ?1",
+        params![source_id],
+        |row| row.get(0),
+    ) {
+        Ok(v) => v,
+        Err(rusqlite::Error::QueryReturnedNoRows) => {
+            return Err("ไม่พบรายการต้นฉบับที่ต้องการคัดลอก".into());
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+
+    let new_name = name.trim().to_string();
+    if new_name.is_empty() {
+        return Err("กรุณากรอกชื่อรายการใหม่".into());
+    }
+    let new_desc = if description.trim().is_empty() {
+        format!("คัดลอกจาก {}", source_name)
+    } else {
+        description.trim().to_string()
+    };
+
+    tx.execute(
+        "INSERT INTO claim_item (name, description) VALUES (?1, ?2)",
+        params![new_name, new_desc],
+    )
+    .map_err(|e| {
+        if e.to_string().contains("UNIQUE") {
+            format!("ชื่อรายการ \"{}\" มีอยู่แล้ว กรุณาใช้ชื่ออื่น", new_name)
+        } else {
+            e.to_string()
+        }
+    })?;
+    let new_id = tx.last_insert_rowid();
+
+    // SQL config (คง tested_at / preview เดิมไว้ เพราะ SQL เหมือนกัน)
+    tx.execute(
+        "INSERT INTO sql_config (claim_item_id, sql_text, tested_at, test_result_preview)
+         SELECT ?1, sql_text, tested_at, test_result_preview FROM sql_config WHERE claim_item_id = ?2",
+        params![new_id, source_id],
+    )
+    .map_err(|e| e.to_string())?;
+
+    // Excel source + sheets + columns + joins
+    let old_source_id: Option<i64> = match tx.query_row(
+        "SELECT id FROM excel_source_config WHERE claim_item_id = ?1",
+        params![source_id],
+        |row| row.get(0),
+    ) {
+        Ok(v) => Some(v),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => return Err(e.to_string()),
+    };
+
+    if let Some(old_source_id) = old_source_id {
+        let (source_type, source_path): (String, String) = tx
+            .query_row(
+                "SELECT source_type, source_path FROM excel_source_config WHERE id = ?1",
+                params![old_source_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|e| e.to_string())?;
+
+        tx.execute(
+            "INSERT INTO excel_source_config (claim_item_id, source_type, source_path)
+             VALUES (?1, ?2, ?3)",
+            params![new_id, source_type, source_path],
+        )
+        .map_err(|e| e.to_string())?;
+        let new_source_id = tx.last_insert_rowid();
+
+        let old_sheets: Vec<(i64, String, i64)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, sheet_name, header_row FROM excel_sheet_config
+                     WHERE excel_source_id = ?1 ORDER BY id",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![old_source_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            rows
+        };
+
+        let mut sheet_map: HashMap<i64, i64> = HashMap::new();
+        for (old_sheet_id, sheet_name, header_row) in old_sheets {
+            tx.execute(
+                "INSERT INTO excel_sheet_config (excel_source_id, sheet_name, header_row)
+                 VALUES (?1, ?2, ?3)",
+                params![new_source_id, sheet_name, header_row],
+            )
+            .map_err(|e| e.to_string())?;
+            let new_sheet_id = tx.last_insert_rowid();
+            sheet_map.insert(old_sheet_id, new_sheet_id);
+
+            tx.execute(
+                "INSERT INTO excel_column_config (sheet_config_id, column_name, display_name)
+                 SELECT ?1, column_name, display_name FROM excel_column_config
+                 WHERE sheet_config_id = ?2 ORDER BY id",
+                params![new_sheet_id, old_sheet_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        let joins: Vec<(i64, String, i64, String)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT left_sheet_config_id, left_column, right_sheet_config_id, right_column
+                     FROM sheet_join_config WHERE claim_item_id = ?1 ORDER BY id",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![source_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            rows
+        };
+
+        for (left_id, left_col, right_id, right_col) in joins {
+            if let (Some(&new_left), Some(&new_right)) =
+                (sheet_map.get(&left_id), sheet_map.get(&right_id))
+            {
+                tx.execute(
+                    "INSERT INTO sheet_join_config
+                     (claim_item_id, left_sheet_config_id, left_column, right_sheet_config_id, right_column)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![new_id, new_left, left_col, new_right, right_col],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+    }
+
+    // Field mappings
+    tx.execute(
+        "INSERT INTO field_mapping_config
+         (claim_item_id, hosxp_column, excel_sheet_name, excel_column, sort_order)
+         SELECT ?1, hosxp_column, excel_sheet_name, excel_column, sort_order
+         FROM field_mapping_config WHERE claim_item_id = ?2 ORDER BY sort_order, id",
+        params![new_id, source_id],
+    )
+    .map_err(|e| e.to_string())?;
+
+    // Compensation diff (รวม show_filename)
+    tx.execute(
+        "INSERT INTO compensation_diff_config
+         (claim_item_id, excel_sheet_name, excel_column, hosxp_column, show_filename)
+         SELECT ?1, excel_sheet_name, excel_column, hosxp_column, show_filename
+         FROM compensation_diff_config WHERE claim_item_id = ?2",
+        params![new_id, source_id],
+    )
+    .map_err(|e| e.to_string())?;
+
+    // Sum columns
+    tx.execute(
+        "INSERT INTO sum_column_config
+         (claim_item_id, source_type, column_key, alias, sort_order)
+         SELECT ?1, source_type, column_key, alias, sort_order
+         FROM sum_column_config WHERE claim_item_id = ?2 ORDER BY sort_order, id",
+        params![new_id, source_id],
+    )
+    .map_err(|e| e.to_string())?;
+
+    let created_at: Option<String> = tx
+        .query_row(
+            "SELECT created_at FROM claim_item WHERE id = ?1",
+            params![new_id],
+            |row| row.get(0),
+        )
+        .ok();
+
+    tx.commit().map_err(|e| e.to_string())?;
+
+    Ok(ClaimItem {
+        id: Some(new_id),
+        name: new_name,
+        description: new_desc,
+        created_at: created_at.clone(),
+        updated_at: created_at,
+    })
 }
 
 // ═══════════════════════════════════════════
@@ -1288,6 +1780,70 @@ fn parse_number(s: &str) -> Option<f64> {
     cleaned.parse::<f64>().ok()
 }
 
+/// Convert a JSON value to a comparable string (used for rep-no extraction).
+fn json_value_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.trim().to_string(),
+        Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Rank a candidate Excel row by its REP NO. value.
+///
+/// If the rep column is on the candidate row's own sheet, use the row value.
+/// Otherwise use the max REP NO. seen in the same source file (eClaim files
+/// carry one REP NO. per file, so this scopes correctly across folder mode).
+fn rep_rank(
+    row: &Map<String, Value>,
+    sheet_name: &str,
+    rep_column: &Option<(String, String)>,
+    file_rep: &std::collections::HashMap<String, f64>,
+) -> f64 {
+    let Some((rep_sheet, rep_letter)) = rep_column else {
+        return f64::NEG_INFINITY;
+    };
+    if rep_sheet == sheet_name {
+        return row
+            .get(rep_letter.as_str())
+            .map(json_value_text)
+            .and_then(|s| parse_number(&s))
+            .unwrap_or(f64::NEG_INFINITY);
+    }
+    let source_file = row
+        .get("__source_file__")
+        .map(json_value_text)
+        .unwrap_or_default();
+    file_rep
+        .get(&source_file)
+        .copied()
+        .unwrap_or(f64::NEG_INFINITY)
+}
+
+/// Pick the candidate row with the highest REP NO. while preserving the
+/// original "first row" behaviour when no REP NO. column is configured.
+fn pick_latest_rep_row<'a>(
+    indices: &[usize],
+    rows: &'a [Map<String, Value>],
+    sheet_name: &str,
+    rep_column: &Option<(String, String)>,
+    file_rep: &std::collections::HashMap<String, f64>,
+) -> Option<&'a Map<String, Value>> {
+    let mut best: Option<&Map<String, Value>> = None;
+    let mut best_rank = f64::NEG_INFINITY;
+    for &i in indices {
+        let Some(row) = rows.get(i) else {
+            continue;
+        };
+        let rank = rep_rank(row, sheet_name, rep_column, file_rep);
+        if best.is_none() || rank > best_rank {
+            best = Some(row);
+            best_rank = rank;
+        }
+    }
+    best
+}
+
 /// Normalize a single raw string value to a canonical form used as a hash-key component.
 /// - Dates  → "YYYY-MM-DD"
 /// - Integers (no fractional part) → "1234"
@@ -1448,11 +2004,14 @@ pub async fn reconcile(
     app: tauri::AppHandle,
     db: State<'_, AppDatabase>,
     cancel: State<'_, CancelFlag>,
+    session: State<'_, SessionState>,
     claim_item_id: i64,
     date_from: String,
     date_to: String,
     show_filename: bool,
 ) -> Result<ReconcileResult, String> {
+    session.require()?;
+
     // Reset cancel flag at start
     cancel.0.store(false, Ordering::SeqCst);
     emit_progress(&app, "sql", "กำลังเตรียมข้อมูล...", 0, 3);
@@ -1599,35 +2158,12 @@ pub async fn reconcile(
     // 2. Query HOSxP
     let conn_config = {
         let conn = db.conn.lock().map_err(|e| e.to_string())?;
-        conn.query_row(
-            "SELECT host, port, database_name, username, password_enc FROM connection_config WHERE id = 1",
-            [],
-            |row| {
-                Ok(ConnectionConfig {
-                    host: row.get(0)?,
-                    port: row.get::<_, i32>(1)? as u16,
-                    database_name: row.get(2)?,
-                    username: row.get(3)?,
-                    password: row.get(4)?,
-                })
-            },
-        )
-        .map_err(|e| e.to_string())?
+        load_connection_config(&conn)?
     };
 
     use mysql_async::prelude::*;
-    use mysql_async::Opts;
 
-    let url = format!(
-        "mysql://{}:{}@{}:{}/{}",
-        conn_config.username,
-        conn_config.password,
-        conn_config.host,
-        conn_config.port,
-        conn_config.database_name
-    );
-    let opts = Opts::from_url(&url).map_err(|e| format!("Invalid connection URL: {}", e))?;
-    let pool = mysql_async::Pool::new(opts);
+    let pool = mysql_async::Pool::new(build_mysql_opts(&conn_config));
     emit_progress(&app, "sql", "กำลังดึงข้อมูลจาก HOSxP...", 0, 3);
 
     let mut mysql_conn = pool
@@ -2041,6 +2577,50 @@ pub async fn reconcile(
         excel_col_sources.push((String::new(), "__source_file__".to_string()));
     }
 
+    // ── 4c. Detect the "REP NO." column for latest-row selection ─────────────
+    // When folder mode contains the same visit/drug in more than one eClaim
+    // file, the same HOSxP key matches every file. The candidate with the
+    // highest REP NO. (the newest claim) must win.
+    let rep_column: Option<(String, String)> = column_configs.iter().find_map(|(sc_id, col)| {
+        let sheet = sheet_configs
+            .iter()
+            .find(|s| s.id == Some(*sc_id))?
+            .sheet_name
+            .clone();
+        let label = format!("{} {}", col.display_name, col.column_name).to_lowercase();
+        if label.contains("rep") && label.contains("no") {
+            Some((sheet, col.column_name.to_uppercase()))
+        } else {
+            None
+        }
+    });
+
+    // source_file → highest REP NO. found in that file
+    let mut file_rep: HashMap<String, f64> = HashMap::new();
+    if let Some((rep_sheet, rep_letter)) = &rep_column {
+        if let Some(rows) = all_excel_data.get(rep_sheet.as_str()) {
+            for row in rows {
+                let source_file = row
+                    .get("__source_file__")
+                    .map(json_value_text)
+                    .unwrap_or_default();
+                if source_file.is_empty() {
+                    continue;
+                }
+                if let Some(rep) = row
+                    .get(rep_letter.as_str())
+                    .map(json_value_text)
+                    .and_then(|s| parse_number(&s))
+                {
+                    let entry = file_rep.entry(source_file).or_insert(rep);
+                    if rep > *entry {
+                        *entry = rep;
+                    }
+                }
+            }
+        }
+    }
+
     let hosxp_total = hosxp_data.len();
     emit_progress(&app, "reconcile", "กำลังกระทบยอด...", 0, hosxp_total);
 
@@ -2093,8 +2673,15 @@ pub async fn reconcile(
                     let matched = sh_idx
                         .index
                         .get(&hosxp_key)
-                        .and_then(|v| v.first().copied())
-                        .map(|i| &sh_idx.rows[i]);
+                        .and_then(|idxs| {
+                            pick_latest_rep_row(
+                                idxs,
+                                &sh_idx.rows,
+                                &sc.sheet_name,
+                                &rep_column,
+                                &file_rep,
+                            )
+                        });
                     if matched.is_some() {
                         found = true;
                         if source_file.is_empty() {
@@ -2147,8 +2734,15 @@ pub async fn reconcile(
                         if let Some(right_sh_idx) = sheet_indexes.get(right_sheet.as_str()) {
                             let matched = right_idx
                                 .get(&composite_key)
-                                .and_then(|v| v.first().copied())
-                                .map(|i| &right_sh_idx.rows[i]);
+                                .and_then(|idxs| {
+                                    pick_latest_rep_row(
+                                        idxs,
+                                        &right_sh_idx.rows,
+                                        right_sheet.as_str(),
+                                        &rep_column,
+                                        &file_rep,
+                                    )
+                                });
                             sheet_matched_row.insert(right_sheet.clone(), matched);
                             // Propagate source file name from join result when not yet known.
                             if source_file.is_empty() {
@@ -2266,7 +2860,12 @@ pub async fn reconcile(
 // ═══════════════════════════════════════════
 
 #[tauri::command]
-pub fn export_result_excel(result: ReconcileResult, save_path: String) -> Result<(), String> {
+pub fn export_result_excel(
+    session: State<'_, SessionState>,
+    result: ReconcileResult,
+    save_path: String,
+) -> Result<(), String> {
+    session.require()?;
     use rust_xlsxwriter::*;
 
     let mut workbook = Workbook::new();
@@ -2733,6 +3332,42 @@ mod tests {
     use super::*;
     use crate::models::FieldMappingConfig;
 
+    #[test]
+    fn pick_latest_rep_row_prefers_newest_file() {
+        let mut old_row = Map::new();
+        old_row.insert("__source_file__".into(), Value::String("old.xls".into()));
+        let mut new_row = Map::new();
+        new_row.insert("__source_file__".into(), Value::String("new.xls".into()));
+        let rows = vec![old_row, new_row];
+
+        let mut file_rep = std::collections::HashMap::new();
+        file_rep.insert("old.xls".to_string(), 691100025.0_f64);
+        file_rep.insert("new.xls".to_string(), 691100035.0_f64);
+
+        let rep_col = Some(("Detail".to_string(), "A".to_string()));
+        let picked =
+            pick_latest_rep_row(&[0, 1], &rows, "Data Drug", &rep_col, &file_rep).unwrap();
+        assert_eq!(
+            picked.get("__source_file__").and_then(|v| v.as_str()),
+            Some("new.xls")
+        );
+    }
+
+    #[test]
+    fn pick_latest_rep_row_keeps_first_when_no_rep_column() {
+        let mut first = Map::new();
+        first.insert("__source_file__".into(), Value::String("first.xls".into()));
+        let mut second = Map::new();
+        second.insert("__source_file__".into(), Value::String("second.xls".into()));
+        let rows = vec![first, second];
+        let file_rep = std::collections::HashMap::new();
+        let picked = pick_latest_rep_row(&[0, 1], &rows, "Data Drug", &None, &file_rep).unwrap();
+        assert_eq!(
+            picked.get("__source_file__").and_then(|v| v.as_str()),
+            Some("first.xls")
+        );
+    }
+
     /// Helper: try a few candidate paths for the test XLS file.
     fn find_test_xls() -> Option<String> {
         let candidates = [
@@ -2892,5 +3527,286 @@ mod tests {
                 lookup_key
             );
         }
+    }
+
+    #[test]
+    fn connection_password_is_encrypted_and_migrated() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE connection_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                host TEXT NOT NULL DEFAULT '',
+                port INTEGER NOT NULL DEFAULT 3306,
+                database_name TEXT NOT NULL DEFAULT '',
+                username TEXT NOT NULL DEFAULT '',
+                password_enc TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+            );
+            INSERT INTO connection_config
+                (id, host, port, database_name, username, password_enc)
+                VALUES (1, '10.0.0.5', 3307, 'hos', 'root', 'plain-secret');
+            ",
+        )
+        .unwrap();
+
+        // First read: plaintext password is still usable and gets migrated.
+        let config = load_connection_config(&conn).unwrap();
+        assert_eq!(config.password, "plain-secret");
+        assert!(config.has_saved_password);
+
+        let stored: String = conn
+            .query_row(
+                "SELECT password_enc FROM connection_config WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(SettingCipher::is_encrypted(&stored));
+        assert!(stored.starts_with("enc:v2:"));
+        assert!(!stored.contains("plain-secret"));
+
+        // Second read: decrypts the keychain envelope back to the same value.
+        let config = load_connection_config(&conn).unwrap();
+        assert_eq!(config.password, "plain-secret");
+        assert_eq!(config.host, "10.0.0.5");
+        assert_eq!(config.port, 3307);
+    }
+
+    #[test]
+    fn duplicate_claim_item_copies_all_config() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE claim_item (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                description TEXT DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+            );
+            CREATE TABLE sql_config (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                claim_item_id INTEGER NOT NULL UNIQUE,
+                sql_text TEXT NOT NULL DEFAULT '',
+                tested_at TEXT,
+                test_result_preview TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+            );
+            CREATE TABLE excel_source_config (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                claim_item_id INTEGER NOT NULL UNIQUE,
+                source_type TEXT NOT NULL DEFAULT 'file',
+                source_path TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+            );
+            CREATE TABLE excel_sheet_config (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                excel_source_id INTEGER NOT NULL,
+                sheet_name TEXT NOT NULL DEFAULT '',
+                header_row INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE TABLE excel_column_config (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sheet_config_id INTEGER NOT NULL,
+                column_name TEXT NOT NULL DEFAULT '',
+                display_name TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE sheet_join_config (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                claim_item_id INTEGER NOT NULL,
+                left_sheet_config_id INTEGER NOT NULL,
+                left_column TEXT NOT NULL DEFAULT '',
+                right_sheet_config_id INTEGER NOT NULL,
+                right_column TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE field_mapping_config (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                claim_item_id INTEGER NOT NULL,
+                hosxp_column TEXT NOT NULL DEFAULT '',
+                excel_sheet_name TEXT NOT NULL DEFAULT '',
+                excel_column TEXT NOT NULL DEFAULT '',
+                sort_order INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE compensation_diff_config (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                claim_item_id INTEGER NOT NULL UNIQUE,
+                excel_sheet_name TEXT NOT NULL DEFAULT '',
+                excel_column TEXT NOT NULL DEFAULT '',
+                hosxp_column TEXT NOT NULL DEFAULT '',
+                show_filename INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE sum_column_config (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                claim_item_id INTEGER NOT NULL,
+                source_type TEXT NOT NULL DEFAULT 'hosxp',
+                column_key TEXT NOT NULL DEFAULT '',
+                alias TEXT NOT NULL DEFAULT '',
+                sort_order INTEGER NOT NULL DEFAULT 0
+            );
+            ",
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO claim_item (id, name, description) VALUES (1, 'REP A', 'desc A')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sql_config (claim_item_id, sql_text, tested_at) VALUES (1, 'SELECT 1', '2026-01-01')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO excel_source_config (id, claim_item_id, source_type, source_path) VALUES (3, 1, 'folder', 'C:\\REP')",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "
+            INSERT INTO excel_sheet_config (id, excel_source_id, sheet_name, header_row)
+                VALUES (10, 3, 'Data Drug', 7), (20, 3, 'Detail', 9);
+            INSERT INTO excel_column_config (sheet_config_id, column_name, display_name)
+                VALUES (10, 'C', 'HN'), (20, 'A', 'REP No.');
+            INSERT INTO sheet_join_config
+                (claim_item_id, left_sheet_config_id, left_column, right_sheet_config_id, right_column)
+                VALUES (1, 10, 'C', 20, 'D');
+            INSERT INTO field_mapping_config
+                (claim_item_id, hosxp_column, excel_sheet_name, excel_column, sort_order)
+                VALUES (1, 'hn', 'Data Drug', 'C', 0), (1, 'icode', 'Data Drug', 'I', 1);
+            INSERT INTO compensation_diff_config
+                (claim_item_id, excel_sheet_name, excel_column, hosxp_column, show_filename)
+                VALUES (1, 'Data Drug', 'T', 'nhso_price', 1);
+            INSERT INTO sum_column_config
+                (claim_item_id, source_type, column_key, alias, sort_order)
+                VALUES (1, 'hosxp', 'nhso_price', 'คาดหวังชดเชย', 0),
+                       (1, 'excel', '[Data Drug] ชดเชยจาก สปสช.', 'ชดเชย', 1);
+            ",
+        )
+        .unwrap();
+
+        let created =
+            duplicate_claim_item_impl(&mut conn, 1, "REP A (copy)".to_string(), String::new())
+                .expect("duplicate failed");
+
+        let new_id = created.id.unwrap();
+        assert_ne!(new_id, 1);
+        assert_eq!(created.name, "REP A (copy)");
+        assert_eq!(created.description, "คัดลอกจาก REP A");
+
+        let count = |sql: &str, id: i64| -> i64 {
+            conn.query_row(sql, params![id], |row| row.get(0)).unwrap()
+        };
+        assert_eq!(
+            count(
+                "SELECT COUNT(*) FROM sql_config WHERE claim_item_id = ?1",
+                new_id
+            ),
+            1
+        );
+        let new_source_id: i64 = conn
+            .query_row(
+                "SELECT id FROM excel_source_config WHERE claim_item_id = ?1",
+                params![new_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            count(
+                "SELECT COUNT(*) FROM excel_sheet_config WHERE excel_source_id = ?1",
+                new_source_id
+            ),
+            2
+        );
+        assert_eq!(
+            count(
+                "SELECT COUNT(*) FROM excel_column_config
+                 WHERE sheet_config_id IN (SELECT id FROM excel_sheet_config WHERE excel_source_id = ?1)",
+                new_source_id
+            ),
+            2
+        );
+        assert_eq!(
+            count(
+                "SELECT COUNT(*) FROM sheet_join_config WHERE claim_item_id = ?1",
+                new_id
+            ),
+            1
+        );
+        // Join must point to the copied sheets, not the original ones.
+        let join_ids: (i64, i64) = conn
+            .query_row(
+                "SELECT left_sheet_config_id, right_sheet_config_id
+                 FROM sheet_join_config WHERE claim_item_id = ?1",
+                params![new_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!(join_ids.0 > 20 && join_ids.1 > 20);
+        assert_eq!(
+            count(
+                "SELECT COUNT(*) FROM field_mapping_config WHERE claim_item_id = ?1",
+                new_id
+            ),
+            2
+        );
+        let (diff_sheet, show_filename): (String, i64) = conn
+            .query_row(
+                "SELECT excel_sheet_name, show_filename FROM compensation_diff_config
+                 WHERE claim_item_id = ?1",
+                params![new_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(diff_sheet, "Data Drug");
+        assert_eq!(show_filename, 1);
+        assert_eq!(
+            count(
+                "SELECT COUNT(*) FROM sum_column_config WHERE claim_item_id = ?1",
+                new_id
+            ),
+            2
+        );
+
+        // Original data must remain untouched.
+        let original_sheets: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM excel_sheet_config WHERE excel_source_id = 3",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(original_sheets, 2);
+    }
+
+    #[test]
+    fn duplicate_claim_item_rejects_duplicate_name() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE claim_item (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                description TEXT DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+            );
+            CREATE TABLE sql_config (id INTEGER PRIMARY KEY, claim_item_id INTEGER, sql_text TEXT);
+            CREATE TABLE excel_source_config (id INTEGER PRIMARY KEY, claim_item_id INTEGER, source_type TEXT, source_path TEXT);
+            CREATE TABLE excel_sheet_config (id INTEGER PRIMARY KEY, excel_source_id INTEGER, sheet_name TEXT, header_row INTEGER);
+            CREATE TABLE excel_column_config (id INTEGER PRIMARY KEY, sheet_config_id INTEGER, column_name TEXT, display_name TEXT);
+            CREATE TABLE sheet_join_config (id INTEGER PRIMARY KEY, claim_item_id INTEGER, left_sheet_config_id INTEGER, left_column TEXT, right_sheet_config_id INTEGER, right_column TEXT);
+            CREATE TABLE field_mapping_config (id INTEGER PRIMARY KEY, claim_item_id INTEGER, hosxp_column TEXT, excel_sheet_name TEXT, excel_column TEXT, sort_order INTEGER);
+            CREATE TABLE compensation_diff_config (id INTEGER PRIMARY KEY, claim_item_id INTEGER, excel_sheet_name TEXT, excel_column TEXT, hosxp_column TEXT);
+            CREATE TABLE sum_column_config (id INTEGER PRIMARY KEY, claim_item_id INTEGER, source_type TEXT, column_key TEXT, alias TEXT, sort_order INTEGER);
+            INSERT INTO claim_item (id, name, description) VALUES (1, 'REP A', '');
+            ",
+        )
+        .unwrap();
+
+        let err = duplicate_claim_item_impl(&mut conn, 1, "REP A".to_string(), String::new())
+            .unwrap_err();
+        assert!(err.contains("มีอยู่แล้ว"), "unexpected error: {}", err);
     }
 }

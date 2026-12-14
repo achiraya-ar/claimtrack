@@ -1,8 +1,15 @@
 import { createRouter, createWebHistory } from "vue-router";
+import { useAuthStore } from "../stores/authStore";
+import { useConnectionStore } from "../stores/connectionStore";
 
 const router = createRouter({
   history: createWebHistory(),
   routes: [
+    {
+      path: "/login",
+      name: "Login",
+      component: () => import("../pages/LoginPage.vue"),
+    },
     {
       path: "/",
       redirect: "/process",
@@ -40,6 +47,44 @@ const router = createRouter({
       component: () => import("../pages/ImportExportPage.vue"),
     },
   ],
+});
+
+router.beforeEach(async (to) => {
+  const auth = useAuthStore();
+  const connection = useConnectionStore();
+  if (!auth.authChecked) await auth.bootstrap();
+  await connection.checkConfigured();
+
+  // First run: no connection saved yet → open connection setup immediately.
+  if (
+    !connection.configured &&
+    !auth.session &&
+    to.path !== "/settings/connection"
+  ) {
+    return "/settings/connection";
+  }
+
+  // Connection setup stays reachable before the first login. After that it
+  // is intentionally hidden from the menu and login screen.
+  if (to.path === "/settings/connection") {
+    return true;
+  }
+
+  if (to.path === "/login") {
+    return auth.session ? "/process" : true;
+  }
+
+  if (!auth.session) {
+    return {
+      path: "/login",
+      query:
+        to.fullPath && to.fullPath !== "/"
+          ? { redirect: to.fullPath }
+          : undefined,
+    };
+  }
+
+  return true;
 });
 
 export default router;

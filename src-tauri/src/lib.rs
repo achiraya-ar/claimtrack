@@ -1,12 +1,46 @@
+mod auth;
 mod commands;
+mod crypto;
 mod db;
 mod models;
 
 use db::AppDatabase;
+use models::SessionUser;
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub struct CancelFlag(pub Arc<AtomicBool>);
+
+/// In-memory login session. Cleared when the app exits, so the user signs in
+/// again on every launch (matching PayPerCase behaviour).
+pub struct SessionState(pub Mutex<Option<SessionUser>>);
+
+impl SessionState {
+    pub fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    pub fn set(&self, user: Option<SessionUser>) -> Result<(), String> {
+        *self.0.lock().map_err(|_| "ระบบเซสชันขัดข้อง".to_string())? = user;
+        Ok(())
+    }
+
+    pub fn clear(&self) -> Result<(), String> {
+        self.set(None)
+    }
+
+    pub fn current(&self) -> Result<Option<SessionUser>, String> {
+        self.0
+            .lock()
+            .map(|guard| guard.clone())
+            .map_err(|_| "ระบบเซสชันขัดข้อง".to_string())
+    }
+
+    pub fn require(&self) -> Result<SessionUser, String> {
+        self.current()?
+            .ok_or_else(|| "กรุณาเข้าสู่ระบบก่อนใช้งาน".to_string())
+    }
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -18,11 +52,17 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .manage(database)
         .manage(CancelFlag(Arc::new(AtomicBool::new(false))))
+        .manage(SessionState::new())
         .invoke_handler(tauri::generate_handler![
             // Connection
             commands::get_connection,
             commands::save_connection,
             commands::test_connection,
+            commands::connection_configured,
+            // Authentication
+            commands::login,
+            commands::logout,
+            commands::current_session,
             // SQL
             commands::validate_sql,
             commands::run_sql_preview,
@@ -31,6 +71,7 @@ pub fn run() {
             commands::create_claim_item,
             commands::update_claim_item,
             commands::delete_claim_item,
+            commands::duplicate_claim_item,
             // SQL Config
             commands::get_sql_config,
             commands::save_sql_config,

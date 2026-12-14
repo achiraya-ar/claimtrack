@@ -127,6 +127,20 @@ export const useItemStore = defineStore("item", () => {
     await loadItems();
   }
 
+  async function duplicateItem(
+    sourceId: number,
+    name: string,
+    description: string,
+  ): Promise<ClaimItem> {
+    const result = await invoke<ClaimItem>("duplicate_claim_item", {
+      sourceId,
+      name,
+      description,
+    });
+    await loadItems();
+    return result;
+  }
+
   // SQL Config
   async function getSqlConfig(claimItemId: number): Promise<SqlConfig | null> {
     return await invoke<SqlConfig | null>("get_sql_config", { claimItemId });
@@ -338,6 +352,7 @@ export const useItemStore = defineStore("item", () => {
     createItem,
     updateItem,
     deleteItem,
+    duplicateItem,
     getSqlConfig,
     saveSqlConfig,
     validateSql,

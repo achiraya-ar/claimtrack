@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref, computed, reactive } from "vue";
+import { onMounted, ref, computed, reactive, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import {
     useItemStore,
@@ -84,6 +84,58 @@ const excelLoading = ref(false);
 const excelError = ref<string | null>(null);
 const excelSourceId = ref<number | null>(null);
 const savedSheetConfigs = ref<ExcelSheetConfig[]>([]);
+
+// ── Excel dirty / structure confirmation ──────────────────────────────────
+// Any change in the Excel step requires "บันทึก Excel" before moving to
+// Mapping. Saving also confirms that the selected sheets/columns still exist
+// in the folder; if they do not, dependent config is reset.
+interface ExcelStructureSnapshot {
+    sheet_name: string;
+    letters: string[];
+}
+const excelDirty = ref(false);
+const excelHydrating = ref(true);
+const lastSavedExcelStructure = ref<ExcelStructureSnapshot[]>([]);
+
+function snapshotExcelStructure(): ExcelStructureSnapshot[] {
+    return selectedSheets.value
+        .filter((s) => s.selected_letters.length > 0)
+        .map((s) => ({
+            sheet_name: s.sheet_name,
+            letters: [...s.selected_letters]
+                .map((l) => l.toUpperCase())
+                .sort(),
+        }));
+}
+
+watch(
+    [sourcePath, sourceType, selectedSheets],
+    () => {
+        if (!excelHydrating.value) excelDirty.value = true;
+    },
+    { deep: true, flush: "sync" },
+);
+
+const excelConfigured = computed(() =>
+    selectedSheets.value.some((s) => s.selected_letters.length > 0),
+);
+
+function goToStep(target: number) {
+    if (target === 3) {
+        if (excelDirty.value) {
+            saveErr.value =
+                "มีการเปลี่ยนแปลงการตั้งค่า Excel — กรุณากด “บันทึก Excel” ก่อนไปหน้าถัดไป";
+            return;
+        }
+        if (!excelConfigured.value) {
+            saveErr.value =
+                "กรุณาเลือก sheet และ column แล้วกด “บันทึก Excel” ก่อนไปหน้าถัดไป";
+            return;
+        }
+    }
+    saveErr.value = null;
+    step.value = target;
+}
 
 // ── Step 3: Mapping ──
 const hosxpColumns = ref<string[]>([]);
@@ -239,6 +291,9 @@ async function loadItemData() {
         }));
     } finally {
         loading.value = false;
+        excelHydrating.value = false;
+        lastSavedExcelStructure.value = snapshotExcelStructure();
+        excelDirty.value = false;
     }
 }
 
@@ -319,15 +374,90 @@ async function handlePickPath() {
 }
 
 // โหลดรายชื่อ sheet ทั้งหมด (ไม่โหลด column ยัง)
+// สำคัญ: ถ้ามีการตั้งค่าเดิมอยู่แล้ว ให้คง sheet/column/mapping เดิมไว้
+// แม้ผู้ใช้จะเลือกโฟลเดอร์ใหม่ — ถ้าโครงสร้างเหมือนเดิมจะใช้งานต่อได้ทันที
 async function handleLoadSheetNames() {
     excelLoading.value = true;
     excelError.value = null;
-    selectedSheets.value = [];
+
+    // Snapshot existing configuration before touching anything.
+    const previousSheets = selectedSheets.value.map((s) => ({
+        ...s,
+        selected_letters: [...s.selected_letters],
+        column_display_names: { ...s.column_display_names },
+    }));
+
     try {
-        availableSheetNames.value = await store.getExcelSheetNames(
+        const names = await store.getExcelSheetNames(
             sourcePath.value,
             sourceType.value,
         );
+        availableSheetNames.value = names;
+
+        // New item — nothing to preserve.
+        if (previousSheets.length === 0) {
+            selectedSheets.value = [];
+            return;
+        }
+
+        const missingSheets: string[] = [];
+        const missingColumns: string[] = [];
+        const refreshed: typeof selectedSheets.value = [];
+
+        for (const prev of previousSheets) {
+            if (!names.includes(prev.sheet_name)) {
+                // Keep the old config untouched; the user may have picked a
+                // wrong folder and can switch back without losing anything.
+                missingSheets.push(prev.sheet_name);
+                refreshed.push({ ...prev, columns_loading: false });
+                continue;
+            }
+
+            let columns: SheetColumnInfo[] = [];
+            try {
+                columns = await store.getExcelColumnLetters(
+                    sourcePath.value,
+                    sourceType.value,
+                    prev.sheet_name,
+                );
+            } catch {
+                // Keep previous column metadata if the new source cannot be read.
+                columns = prev.columns;
+            }
+
+            const validLetters = new Set(
+                columns.map((c) => c.letter.toUpperCase()),
+            );
+            const lost = prev.selected_letters.filter(
+                (letter) => !validLetters.has(letter.toUpperCase()),
+            );
+            if (lost.length > 0) {
+                missingColumns.push(
+                    `${prev.sheet_name}: ${lost.join(", ")}`,
+                );
+            }
+
+            refreshed.push({
+                ...prev,
+                columns,
+                columns_loading: false,
+                // Keep selected letters exactly as configured. If the folder
+                // has the same structure every checkbox stays ticked.
+                selected_letters: prev.selected_letters,
+            });
+        }
+
+        selectedSheets.value = refreshed;
+
+        if (missingSheets.length > 0) {
+            excelError.value = `ไม่พบ sheet ในโฟลเดอร์ใหม่: ${missingSheets.join(
+                ", ",
+            )} — การตั้งค่าเดิมยังคงอยู่`;
+        } else if (missingColumns.length > 0) {
+            excelError.value = `พบคอลัมน์ไม่ครบในโฟลเดอร์ใหม่: ${missingColumns.join(
+                "; ",
+            )} — การตั้งค่าเดิมยังคงอยู่`;
+        }
     } catch (e: any) {
         excelError.value = e.toString();
     } finally {
@@ -447,10 +577,66 @@ function getMappingColumnOptions(
     });
 }
 
+async function resetExcelDependentConfigs(srcId: number) {
+    // Structure changed → clear everything that depends on the old sheets/
+    // columns. SQL and the source path are kept.
+    await store.saveExcelSheets(srcId, []);
+    await store.saveSheetJoins(itemId.value, []);
+    await store.saveFieldMappings(itemId.value, []);
+    await store.saveCompensationDiff(itemId.value, "", "", "");
+    await store.saveSumColumns(itemId.value, []);
+
+    selectedSheets.value = [];
+    savedSheetConfigs.value = [];
+    sheetJoins.value = [];
+    fieldMappings.value = [];
+    compDiff.excel_sheet_name = "";
+    compDiff.excel_column = "";
+    compDiff.hosxp_column = "";
+    showCompDiff.value = false;
+    sumColumns.value = [];
+    lastSavedExcelStructure.value = [];
+    excelDirty.value = false;
+}
+
 async function handleSaveExcel() {
     saveMsg.value = null;
     saveErr.value = null;
+
+    if (!sourcePath.value) {
+        saveErr.value = "กรุณาเลือกไฟล์หรือโฟลเดอร์ Excel ก่อนบันทึก";
+        return;
+    }
+
     try {
+        // ── 1. Validate the new folder structure against the last saved config ──
+        const missingSheets: string[] = [];
+        const missingColumns: string[] = [];
+
+        for (const saved of lastSavedExcelStructure.value) {
+            if (!availableSheetNames.value.includes(saved.sheet_name)) {
+                missingSheets.push(saved.sheet_name);
+                continue;
+            }
+            const current = selectedSheets.value.find(
+                (s) => s.sheet_name === saved.sheet_name,
+            );
+            // If the user removed this sheet from the selection, that is an
+            // intentional config change, not a folder structure change.
+            if (!current) continue;
+            const validLetters = new Set(
+                current.columns.map((c) => c.letter.toUpperCase()),
+            );
+            for (const letter of saved.letters) {
+                if (!validLetters.has(letter)) {
+                    missingColumns.push(`${saved.sheet_name}: ${letter}`);
+                }
+            }
+        }
+
+        const structureChanged =
+            missingSheets.length > 0 || missingColumns.length > 0;
+
         const srcId = await store.saveExcelSource(
             itemId.value,
             sourceType.value,
@@ -458,7 +644,31 @@ async function handleSaveExcel() {
         );
         excelSourceId.value = srcId;
 
-        // บันทึกเฉพาะ sheets ที่มีคอลัมน์ถูกเลือก
+        if (structureChanged) {
+            const detail = [
+                missingSheets.length
+                    ? `sheet ที่หายไป: ${missingSheets.join(", ")}`
+                    : "",
+                missingColumns.length
+                    ? `column ที่หายไป: ${missingColumns.join(", ")}`
+                    : "",
+            ]
+                .filter(Boolean)
+                .join(" | ");
+
+            await resetExcelDependentConfigs(srcId);
+            excelError.value = `โครงสร้างโฟลเดอร์เปลี่ยน — รีเซตการตั้งค่าเดิมแล้ว (${detail}) กรุณาตั้งค่า sheet/column ใหม่`;
+            saveMsg.value = `โครงสร้างโฟลเดอร์เปลี่ยน (${detail}) — รีเซตการตั้งค่า Excel/Mapping แล้ว กรุณาตั้งค่าใหม่`;
+            setTimeout(() => (saveMsg.value = null), 8000);
+            return;
+        }
+
+        if (selectedSheets.value.length === 0) {
+            saveErr.value = "กรุณาเลือก sheet อย่างน้อย 1 sheet ก่อนบันทึก";
+            return;
+        }
+
+        // ── 2. Structure is compatible → save as before ─────────────────────
         const sheetsToSave: ExcelSheetConfig[] = selectedSheets.value
             .filter((s) => s.selected_letters.length > 0)
             .map((s) => ({
@@ -511,6 +721,8 @@ async function handleSaveExcel() {
             }));
         await store.saveSheetJoins(itemId.value, joinsToSave);
 
+        lastSavedExcelStructure.value = snapshotExcelStructure();
+        excelDirty.value = false;
         saveMsg.value = "บันทึก Excel สำเร็จ";
         setTimeout(() => (saveMsg.value = null), 3000);
     } catch (e: any) {
@@ -649,7 +861,7 @@ async function handleSaveMapping() {
             <div
                 class="wizard-step"
                 :class="{ active: step === 3 }"
-                @click="step = 3"
+                @click="goToStep(3)"
             >
                 <span class="step-number">3</span>
                 <Link2 :size="16" />
@@ -930,6 +1142,16 @@ async function handleSaveMapping() {
                             เลือก
                         </button>
                     </div>
+                    <p
+                        style="
+                            font-size: 12px;
+                            color: var(--gray-500);
+                            margin-top: 4px;
+                        "
+                    >
+                        หากโฟลเดอร์ใหม่มี sheet และ column เหมือนเดิม
+                        ระบบจะคงการตั้งค่าเดิมไว้ ไม่ต้องเลือกใหม่ทั้งหมด
+                    </p>
                 </div>
 
                 <div
@@ -1315,12 +1537,47 @@ async function handleSaveMapping() {
                 </button>
             </div>
 
+            <p
+                v-if="excelDirty"
+                style="
+                    margin-top: 8px;
+                    color: var(--color-amber, #e07a00);
+                    font-size: 12.5px;
+                    font-weight: 600;
+                "
+            >
+                <AlertTriangle
+                    :size="14"
+                    style="
+                        display: inline;
+                        vertical-align: middle;
+                        margin-right: 4px;
+                    "
+                />
+                มีการเปลี่ยนแปลง — กรุณากด “บันทึก Excel” ก่อนไปหน้า Mapping
+            </p>
+            <p
+                v-else-if="!excelConfigured"
+                style="
+                    margin-top: 8px;
+                    color: var(--gray-500);
+                    font-size: 12.5px;
+                "
+            >
+                กรุณาเลือก sheet และ column แล้วกด “บันทึก Excel”
+                ก่อนไปหน้า Mapping
+            </p>
+
             <div class="flex-between mt-3">
                 <button class="btn btn-secondary" @click="step = 1">
                     <ArrowLeft :size="14" />
                     กลับ: SQL
                 </button>
-                <button class="btn btn-primary" @click="step = 3">
+                <button
+                    class="btn btn-primary"
+                    @click="goToStep(3)"
+                    :disabled="excelDirty || !excelConfigured"
+                >
                     ถัดไป: Mapping
                     <ArrowRight :size="14" />
                 </button>

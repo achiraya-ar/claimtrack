@@ -16,6 +16,24 @@ pub struct ConnectionConfig {
     pub database_name: String,
     pub username: String,
     pub password: String,
+    /// True when a password is already stored (encrypted) in SQLite.
+    /// The password itself is never sent back to the webview.
+    #[serde(default)]
+    pub has_saved_password: bool,
+    /// Set when the stored password exists but cannot be decrypted, for
+    /// example after the OS keychain entry was removed or changed.
+    #[serde(default)]
+    pub password_error: Option<String>,
+}
+
+// ── Session ──
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionUser {
+    pub officer_id: i64,
+    pub login_name: String,
+    pub display_name: String,
+    pub doctor_code: Option<String>,
+    pub role: String,
 }
 
 // ── Claim Item ──

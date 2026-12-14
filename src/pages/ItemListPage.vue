@@ -11,6 +11,7 @@ import {
     FileSpreadsheet,
     Search,
     Save,
+    Copy,
     ArrowUpDown,
     ArrowUp,
     ArrowDown,
@@ -22,10 +23,15 @@ const store = useItemStore();
 const showAddModal = ref(false);
 const showEditModal = ref(false);
 const showDeleteModal = ref(false);
+const showCopyModal = ref(false);
 const newName = ref("");
 const newDesc = ref("");
 const editItem = ref<ClaimItem | null>(null);
 const deleteItemTarget = ref<ClaimItem | null>(null);
+const copySource = ref<ClaimItem | null>(null);
+const copyName = ref("");
+const copyDesc = ref("");
+const copySaving = ref(false);
 const saveError = ref<string | null>(null);
 const searchQuery = ref("");
 
@@ -111,6 +117,39 @@ async function handleDelete() {
     if (!deleteItemTarget.value?.id) return;
     await store.deleteItem(deleteItemTarget.value.id);
     showDeleteModal.value = false;
+}
+
+function openCopy(item: ClaimItem) {
+    copySource.value = item;
+    copyName.value = `${item.name} (คัดลอก)`;
+    copyDesc.value = item.description || "";
+    showCopyModal.value = true;
+    saveError.value = null;
+}
+
+async function handleCopy() {
+    if (!copySource.value?.id) return;
+    const name = copyName.value.trim();
+    if (!name) {
+        saveError.value = "กรุณากรอกชื่อรายการใหม่";
+        return;
+    }
+    copySaving.value = true;
+    saveError.value = null;
+    try {
+        const created = await store.duplicateItem(
+            copySource.value.id,
+            name,
+            copyDesc.value.trim(),
+        );
+        showCopyModal.value = false;
+        // พาเข้าหน้าตั้งค่าของรายการใหม่ทันที เพื่อให้แก้ไขค่าต่าง ๆ ได้
+        if (created.id) router.push(`/items/${created.id}/config`);
+    } catch (e: any) {
+        saveError.value = e.toString();
+    } finally {
+        copySaving.value = false;
+    }
 }
 
 function goConfig(id: number) {
@@ -296,6 +335,14 @@ function goConfig(id: number) {
                             ตั้งค่า
                         </button>
                         <button
+                            class="btn-copy"
+                            @click="openCopy(item)"
+                            title="คัดลอกรายการพร้อมการตั้งค่า"
+                        >
+                            <Copy :size="13" />
+                            คัดลอก
+                        </button>
+                        <button
                             class="btn-icon"
                             @click="openEdit(item)"
                             title="แก้ไข"
@@ -409,6 +456,74 @@ function goConfig(id: number) {
                     <button class="btn btn-primary" @click="handleEdit">
                         <Save :size="14" />
                         บันทึก
+                    </button>
+                </div>
+            </div>
+        </div>
+
+        <!-- ══ Copy Modal ══ -->
+        <div
+            v-if="showCopyModal && copySource"
+            class="modal-overlay"
+            @click.self="showCopyModal = false"
+        >
+            <div class="modal-content">
+                <div class="modal-header"><h2>คัดลอกรายการ</h2></div>
+                <p
+                    style="
+                        font-size: 13px;
+                        color: var(--gray-500);
+                        margin-bottom: 12px;
+                        line-height: 1.5;
+                    "
+                >
+                    คัดลอกการตั้งค่าทั้งหมดของ
+                    <strong>"{{ copySource.name }}"</strong>
+                    ได้แก่ SQL, Excel, Mapping, Join, ส่วนต่างการชดเชย
+                    และยอดรวม แล้วเปิดหน้าตั้งค่าให้แก้ไขต่อ
+                </p>
+                <div class="form-group mb-2">
+                    <label class="form-label">ชื่อรายการใหม่</label>
+                    <input
+                        v-model="copyName"
+                        class="form-input"
+                        placeholder="เช่น REP. ยาสมุนไพร (คัดลอก)"
+                        @keyup.enter="handleCopy"
+                    />
+                </div>
+                <div class="form-group mb-2">
+                    <label class="form-label">คำอธิบาย (ไม่จำเป็น)</label>
+                    <textarea
+                        v-model="copyDesc"
+                        class="form-textarea"
+                        placeholder="รายละเอียดเพิ่มเติม"
+                    ></textarea>
+                </div>
+                <div
+                    v-if="saveError"
+                    style="
+                        color: var(--color-error-red);
+                        font-size: 13px;
+                        margin-bottom: 8px;
+                    "
+                >
+                    {{ saveError }}
+                </div>
+                <div class="modal-footer">
+                    <button
+                        class="btn btn-secondary"
+                        @click="showCopyModal = false"
+                        :disabled="copySaving"
+                    >
+                        ยกเลิก
+                    </button>
+                    <button
+                        class="btn btn-primary"
+                        @click="handleCopy"
+                        :disabled="!copyName.trim() || copySaving"
+                    >
+                        <Copy :size="14" />
+                        {{ copySaving ? "กำลังคัดลอก..." : "คัดลอก" }}
                     </button>
                 </div>
             </div>
@@ -541,7 +656,7 @@ function goConfig(id: number) {
     text-align: left;
 }
 .lh-actions {
-    flex: 0 0 180px;
+    flex: 0 0 270px;
     text-align: right;
 }
 
@@ -582,7 +697,7 @@ function goConfig(id: number) {
     flex: 0 0 160px;
 }
 .lr-actions {
-    flex: 0 0 180px;
+    flex: 0 0 270px;
     display: flex;
     justify-content: flex-end;
 }
@@ -671,6 +786,30 @@ function goConfig(id: number) {
 .btn-config:hover {
     background: var(--color-error-red);
     box-shadow: 0 2px 8px rgba(217, 79, 61, 0.35);
+}
+
+/* Copy button */
+.btn-copy {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 6px 10px;
+    background: var(--gray-100);
+    color: var(--color-deep-sea);
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    font-size: 12.5px;
+    font-weight: 600;
+    font-family: inherit;
+    cursor: pointer;
+    transition:
+        background 0.15s,
+        color 0.15s;
+    white-space: nowrap;
+}
+.btn-copy:hover {
+    background: var(--gray-200);
+    color: var(--color-brand);
 }
 
 /* Danger icon button */
